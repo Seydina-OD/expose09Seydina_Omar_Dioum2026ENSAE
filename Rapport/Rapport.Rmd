@@ -1,0 +1,1446 @@
+---
+output:
+  pdf_document:
+    toc: false
+    number_sections: false
+    latex_engine: xelatex
+    fig_caption: true
+    fig_height: 4
+    fig_width: 7
+    keep_tex: false
+fontsize: 12pt
+geometry: "left=3cm, right=2.5cm, top=3cm, bottom=3cm"
+header-includes:
+  - \usepackage{booktabs}
+  - \usepackage{float}
+  - \usepackage{fancyhdr}
+  - \usepackage{graphicx}
+  - \usepackage{xcolor}
+  - \usepackage{titlesec}
+  - \usepackage{tocloft}
+  - \usepackage{hyperref}
+  - \usepackage{setspace}
+  - \usepackage{array}
+  - \usepackage{longtable}
+  - \usepackage{needspace}
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo      = FALSE,
+  message   = FALSE,
+  warning   = FALSE,
+  fig.pos   = "H",
+  out.width = "90%",
+  fig.align = "center",
+  fig.crop  = FALSE        # désactive pdfcrop (perl non requis)
+)
+
+# Chemin vers le dossier Logo/ à la racine du projet
+if (!requireNamespace("here", quietly = TRUE)) install.packages("here")
+library(here)
+
+# Copier les logos dans le dossier de travail de knitr pour que LaTeX les trouve
+logos <- c("logo_senegal.png", "logo_ansd.png", "logo_ensae.png")
+for (logo in logos) {
+  src <- here("Logo", logo)
+  dst <- file.path(getwd(), logo)
+  if (file.exists(src) && !file.exists(dst)) file.copy(src, dst)
+}
+```
+
+```{r packages, include=FALSE}
+library(dplyr)
+library(lubridate)
+library(ggplot2)
+library(geosphere)
+library(lsa)
+library(purrr)
+library(tidyr)
+library(car)
+library(knitr)
+library(kableExtra)
+```
+
+```{r chargement, include=FALSE}
+# # Chemin robuste : cherche le .rds dans le même dossier que ce .Rmd,
+# # quel que soit le répertoire de travail de la console RStudio.
+# rds_path <- file.path(
+#   dirname(knitr::current_input(dir = TRUE)),
+#   "data_enquete_simulee.rds"
+# )
+# if (!file.exists(rds_path)) {
+#   stop(paste0(
+#     "Fichier introuvable : ", rds_path,
+#     "\nPlacez data_enquete_simulee.rds dans le même dossier que Rapport.Rmd."
+#   ))
+# # }
+# enquete <- readRDS(rds_path)
+
+
+
+if (!requireNamespace("here", quietly = TRUE)) install.packages("here")
+library(here)
+
+rds_path <- here("data", "data_enquete_simulee.rds")
+if (!file.exists(rds_path)) {
+  stop(paste0(
+    "Fichier introuvable : ", rds_path,
+    "\nVérifiez que data_enquete_simulee.rds est bien dans le dossier data/."
+  ))
+}
+enquete <- readRDS(rds_path)
+
+enquete <- enquete %>%
+  mutate(
+    duree_minutes = as.numeric(
+      difftime(heure_fin, heure_debut, units = "mins")),
+    type = ifelse(fraude_reelle == 1, "Fraudeur", "Honnête")
+  )
+```
+
+<!-- ================================================================ -->
+<!--  CALCULS PRÉLIMINAIRES (tous cachés — résultats appelés ensuite)  -->
+<!-- ================================================================ -->
+```{r prep_cosinus, include=FALSE}
+  enquete <- enquete %>%
+  mutate(
+    edu_num = case_when(
+      niveau_edu_chef == "Aucun"      ~ 0,
+      niveau_edu_chef == "Primaire"   ~ 1,
+      niveau_edu_chef == "Secondaire" ~ 2,
+      niveau_edu_chef == "Superieur"  ~ 3
+    )
+  )
+
+vars_reponse <- enquete %>%
+  select(questionnaire_id, enqueteur_id, type,
+         taille_menage, acces_eau, acces_electricite,
+         revenu_mensuel, edu_num, nsp_count) %>%
+  mutate(across(c(taille_menage, acces_eau, acces_electricite,
+                  revenu_mensuel, edu_num, nsp_count),
+                scale))
+```
+```
+
+
+```{r indicateurs_duree, include=FALSE}
+# --- Indicateurs 1 et 3 : durée ---
+ind_duree <- enquete %>%
+  group_by(enqueteur_id) %>%
+  summarise(
+    n_quest      = n(),
+    duree_moy    = mean(duree_minutes, na.rm = TRUE),
+    prop_courtes = mean(duree_minutes < 15, na.rm = TRUE),
+    fraude_reelle = first(fraude_reelle),
+    .groups = "drop"
+  ) %>%
+  mutate(z_duree = as.numeric(scale(duree_moy)))
+```
+
+```{r indicateurs_gps, include=FALSE}
+# --- Indicateurs 4 et 5 : dispersion GPS ---
+enquete_gps <- enquete %>%
+  group_by(enqueteur_id) %>%
+  mutate(
+    lon_c = mean(longitude, na.rm = TRUE),
+    lat_c = mean(latitude,  na.rm = TRUE)
+  ) %>%
+  ungroup() %>%
+  mutate(
+    dist_centroide_km = distHaversine(
+      cbind(longitude, latitude),
+      cbind(lon_c,     lat_c)
+    ) / 1000
+  )
+
+ind_gps <- enquete_gps %>%
+  group_by(enqueteur_id) %>%
+  summarise(
+    D_i          = mean(dist_centroide_km, na.rm = TRUE),
+    dist_max_km  = max(dist_centroide_km,  na.rm = TRUE),
+    .groups = "drop"
+  )
+```
+
+```{r indicateurs_cosinus, include=FALSE}
+# --- Indicateur 7 : similarité cosinus moyenne ---
+# Variables de réponse : toutes les colonnes numériques hors métadonnées
+calculer_similarite <- function(id_enqueteur) {
+  idx <- which(vars_reponse$enqueteur_id == id_enqueteur)
+  if (length(idx) < 2) {
+    return(tibble(enqueteur_id = id_enqueteur, similarite_moyenne = NA_real_))
+  }
+  mat         <- vars_reponse[idx, ] %>%
+    select(taille_menage, acces_eau, acces_electricite,
+           revenu_mensuel, edu_num, nsp_count) %>%
+    as.matrix()
+  mat_cos     <- cosine(t(mat))
+  sim_moyenne <- mean(mat_cos[upper.tri(mat_cos)], na.rm = TRUE)
+  return(tibble(enqueteur_id = id_enqueteur, similarite_moyenne = sim_moyenne))
+}
+
+similarite_enqueteurs <- map_df(unique(vars_reponse$enqueteur_id), calculer_similarite)
+
+similarite_enqueteurs <- similarite_enqueteurs %>%
+  left_join(enquete %>% select(enqueteur_id, type) %>% distinct(),
+            by = "enqueteur_id") %>%
+  arrange(desc(similarite_moyenne))
+```
+
+```{r tests_stat, include=FALSE}
+# --- Indicateur 8 : test de Wilcoxon sur les durées ---
+ids <- unique(enquete$enqueteur_id)
+
+p_wilcoxon <- map_dfr(ids, function(id) {
+  dur_focal  <- enquete$duree_minutes[enquete$enqueteur_id == id]
+  dur_autres <- enquete$duree_minutes[enquete$enqueteur_id != id]
+  p <- tryCatch(
+    # alternative = "less" : on teste si les durées de l'enquêteur i
+    # sont anormalement COURTES par rapport aux autres (signal fraude)
+    wilcox.test(dur_focal, dur_autres,
+                alternative = "less", exact = FALSE)$p.value,
+    error = function(e) NA_real_
+  )
+  tibble(enqueteur_id = id, p_wilcoxon_brut = p)
+})
+
+# --- Indicateur 9 : test de Levene sur le revenu ---
+p_levene <- map_dfr(ids, function(id) {
+  df_test <- enquete %>%
+    mutate(grp = factor(ifelse(enqueteur_id == id, "focal", "autres")))
+  p <- tryCatch(
+    car::leveneTest(revenu_mensuel ~ grp, data = df_test)$`Pr(>F)`[1],
+    error = function(e) NA_real_
+  )
+  tibble(enqueteur_id = id, p_levene_brut = p)
+})
+
+# --- Indicateur 10 : test binomial sur les NSP ---
+# Référence = probabilité qu'une question reçoive une réponse NSP,
+# calculée sur les HONNÊTES uniquement (filtrés) et divisée par 10
+# (nombre de questions par questionnaire).
+# alternative = "less" : le fraudeur note MOINS de NSP que prévu.
+col_nsp <- "nsp_count"
+if (col_nsp %in% names(enquete)) {
+  p_ref_nsp <- enquete %>%
+    filter(type == "Honnête") %>%
+    summarise(p = mean(.data[[col_nsp]], na.rm = TRUE) / 10) %>%
+    pull(p)
+
+  p_binom <- enquete %>%
+    group_by(enqueteur_id) %>%
+    summarise(
+      n_questionnaires = n(),
+      total_questions  = n() * 10,         # 10 questions par questionnaire
+      total_nsp        = sum(.data[[col_nsp]], na.rm = TRUE),
+      .groups = "drop"
+    ) %>%
+    rowwise() %>%
+    mutate(
+      p_binom_brut = tryCatch(
+        binom.test(
+          x           = total_nsp,
+          n           = total_questions,
+          p           = p_ref_nsp,
+          alternative = "less"             # suspect si MOINS de NSP
+        )$p.value,
+        error = function(e) NA_real_
+      )
+    ) %>%
+    ungroup() %>%
+    select(enqueteur_id, p_binom_brut)
+} else {
+  p_binom <- tibble(enqueteur_id = ids, p_binom_brut = NA_real_)
+}
+```
+
+```{r score_composite, include=FALSE}
+# --- Correction Benjamini-Hochberg (par famille de tests) ---
+p_tests <- p_wilcoxon %>%
+  left_join(p_levene, by = "enqueteur_id") %>%
+  left_join(p_binom,  by = "enqueteur_id") %>%
+  mutate(
+    p_wilcoxon_adj = p.adjust(p_wilcoxon_brut, method = "BH"),
+    p_levene_adj   = p.adjust(p_levene_brut,   method = "BH"),
+    p_binom_adj    = p.adjust(p_binom_brut,     method = "BH")
+  )
+
+# --- Assemblage de tous les indicateurs ---
+normalize_mm <- function(x) {
+  r <- range(x, na.rm = TRUE)
+  if (diff(r) == 0) return(rep(0, length(x)))
+  (x - r[1]) / diff(r)
+}
+
+score_final <- ind_duree %>%
+  left_join(ind_gps,     by = "enqueteur_id") %>%
+  left_join(similarite_enqueteurs, by = "enqueteur_id") %>%
+  left_join(p_tests,     by = "enqueteur_id") %>%
+  mutate(
+    # Normalisation min-max (valeur haute = plus suspect)
+    n1  = normalize_mm(-z_duree),          # durée faible → suspect
+    n3  = normalize_mm(prop_courtes),      # proportion élevée → suspect
+    n4  = normalize_mm(-D_i),              # dispersion FAIBLE → suspect (neg.)
+    n5  = normalize_mm(-dist_max_km),      # distance FAIBLE → suspect (neg.)
+    n7  = normalize_mm(similarite_moyenne),# similarité haute → suspect
+    n8  = normalize_mm(1 - p_wilcoxon_adj),
+    n9  = normalize_mm(1 - p_levene_adj),
+    n10 = normalize_mm(1 - p_binom_adj)
+  ) %>%
+  mutate(
+    score_composite = (2*n1 + 2*n3 + 1.5*n4 + 1.5*n5 +
+                       2*n7 + 1*n8 + 1.5*n9 + 1.5*n10) / 13
+  ) %>%
+  mutate(suspect = ifelse(score_composite > 0.7, "Suspect", "OK"))
+
+# --- Performances de détection ---
+confusion <- score_final %>%
+  mutate(
+    detection = case_when(
+      suspect == "Suspect" & fraude_reelle == 1 ~ "VP",
+      suspect == "Suspect" & fraude_reelle == 0 ~ "FP",
+      suspect == "OK"      & fraude_reelle == 1 ~ "FN",
+      TRUE                                       ~ "VN"
+    )
+  ) %>%
+  count(detection) %>%
+  tidyr::pivot_wider(names_from = detection, values_from = n, values_fill = 0)
+
+# Extraction robuste : 0 si la catégorie est absente (ex. aucun FP)
+get_conf <- function(df, col) {
+  if (col %in% names(df)) df[[col]][1] else 0L
+}
+vp <- get_conf(confusion, "VP")
+fp <- get_conf(confusion, "FP")
+fn <- get_conf(confusion, "FN")
+vn <- get_conf(confusion, "VN")
+sensibilite  <- ifelse((vp + fn) > 0, vp / (vp + fn), NA_real_)
+specificite  <- ifelse((vn + fp) > 0, vn / (vn + fp), NA_real_)
+precision    <- ifelse((vp + fp) > 0, vp / (vp + fp), NA_real_)
+f1_score     <- ifelse(!is.na(precision) & !is.na(sensibilite) &
+                         (precision + sensibilite) > 0,
+                       2 * precision * sensibilite / (precision + sensibilite),
+                       NA_real_)
+```
+
+```{r estimations, include=FALSE}
+
+
+# --- Estimations E1 (toute la base) et E2 (suspects retirés) ---
+enqueteurs_suspects <- score_final %>% filter(suspect == "Suspect") %>% pull(enqueteur_id)
+
+echantillon_E1 <- enquete
+echantillon_E2 <- enquete %>% filter(!enqueteur_id %in% enqueteurs_suspects)
+
+calculer_estimations <- function(data) {
+  tibble(
+    revenu_moyen       = mean(data$revenu_mensuel,    na.rm = TRUE),
+    acces_eau_pct      = mean(data$acces_eau,         na.rm = TRUE) * 100,
+    acces_elec_pct     = mean(data$acces_electricite, na.rm = TRUE) * 100,
+    taille_moy         = mean(data$taille_menage,     na.rm = TRUE)
+  )
+}
+
+e1 <- calculer_estimations(echantillon_E1)
+e2 <- calculer_estimations(echantillon_E2)
+
+biais <- tibble(
+  Variable = c("Revenu mensuel (FCFA)",
+               "Accès à l'eau (%)",
+               "Accès à l'électricité (%)",
+               "Taille du ménage"),
+  E1_sans_correction = c(e1$revenu_moyen, e1$acces_eau_pct,
+                         e1$acces_elec_pct, e1$taille_moy),
+  E2_corrige = c(e2$revenu_moyen, e2$acces_eau_pct,
+                 e2$acces_elec_pct, e2$taille_moy)
+) %>%
+  mutate(
+    Biais_absolu = E1_sans_correction - E2_corrige,
+    Biais_relatif_pct = round((Biais_absolu / E2_corrige) * 100, 2)
+  )
+```
+
+
+<!-- ================================================================ -->
+<!--  PAGE DE GARDE                                                    -->
+<!-- ================================================================ -->
+
+\pagenumbering{gobble}
+\pagestyle{empty}
+
+\begin{titlepage}
+\centering
+
+\begin{tabular}{ccc}
+  \includegraphics[height=2cm]{logo_senegal.png} &
+  \includegraphics[height=2cm]{logo_ansd.png}    &
+  \includegraphics[height=2cm]{logo_ensae.png}
+\end{tabular}
+
+\vspace{0.4cm}
+\noindent\rule{\textwidth}{0.8pt}
+\vspace{0.3cm}
+
+{\large \textbf{République du Sénégal}}
+
+\vspace{0.2cm}
+{\large Agence Nationale de la Statistique et de la Démographie (ANSD)}
+
+\vspace{0.2cm}
+{\large École Nationale de la Statistique et de l'Analyse Économique (ENSAE)}
+
+\vspace{0.3cm}
+\noindent\rule{\textwidth}{0.8pt}
+
+\vspace{1.5cm}
+
+{\LARGE \textbf{Détection de fraude et d'anomalies}}
+
+\vspace{0.4cm}
+
+{\LARGE \textbf{dans des données d'enquête terrain}}
+
+\vspace{0.8cm}
+
+{\large \textit{Traitement Statistique avec R --- Thème 9}}
+
+\vspace{0.3cm}
+
+{\large ISEP2 --- Année académique 2025-2026}
+
+\vspace{2cm}
+
+\begin{tabular}{ll}
+  \textbf{Rédigé par :}  & Seydina Omar DIOUM\\[0.5cm]
+  \textbf{Superviseur :} & [M Hady DIALLO] \\[0.5cm]
+  \textbf{Année :}       & 2025-2026 \\
+\end{tabular}
+
+\vfill
+
+{\large Mai 2026}
+
+\end{titlepage}
+
+\pagenumbering{roman}
+\setcounter{page}{1}
+
+\newpage
+
+<!-- ================================================================ -->
+<!--  DÉCHARGE                                                         -->
+<!-- ================================================================ -->
+
+\thispagestyle{empty}
+
+\begin{center}
+  \textbf{\large DÉCHARGE}
+\end{center}
+
+\vspace{1cm}
+
+L'auteur du présent document assume l'entière responsabilité des propos tenus et
+des positions soutenues dans le présent rapport. L'École nationale de la Statistique
+et de l'Analyse économique et l'Agence nationale de la Statistique et de la
+Démographie n'entendent y donner aucune approbation ni improbation.
+
+\newpage
+
+<!-- ================================================================ -->
+<!--  REMERCIEMENTS                                                    -->
+<!-- ================================================================ -->
+
+\thispagestyle{empty}
+
+\begin{center}
+  \textbf{\large REMERCIEMENTS}
+\end{center}
+
+\vspace{1cm}
+
+Je tiens à exprimer ma sincère gratitude à mon superviseur pour ses orientations
+éclairées tout au long de ce travail. Mes remerciements vont également à
+l'ensemble du corps enseignant de l'ENSAE Dakar pour la qualité de la formation
+dispensée au cours de cette année académique. Je remercie enfin mes camarades de
+promotion pour les échanges fructueux qui ont contribué à enrichir cette réflexion.
+
+\newpage
+
+<!-- ================================================================ -->
+<!--  AVANT-PROPOS                                                     -->
+<!-- ================================================================ -->
+
+\thispagestyle{empty}
+
+\begin{center}
+  \textbf{\large AVANT-PROPOS}
+\end{center}
+
+\vspace{1cm}
+
+Ce rapport est produit dans le cadre du cours de Traitement Statistique avec R
+(ISEP2, année académique 2025-2026) de l'École Nationale de la Statistique et
+de l'Analyse Économique (ENSAE) de Dakar. Il constitue le livrable écrit du
+Thème 9, consacré à la détection de fraude et d'anomalies dans des données
+d'enquête terrain simulées.
+
+Le travail réalisé s'inscrit dans la continuité des préoccupations méthodologiques
+qui traversent les grandes enquêtes statistiques menées en Afrique subsaharienne,
+telles que l'Enquête Harmonisée sur les Conditions de Vie des Ménages (EHCVM).
+La maîtrise du risque de fraude y constitue un enjeu majeur pour la fiabilité
+des indicateurs produits et leur utilisation dans les politiques publiques.
+
+\newpage
+
+<!-- ================================================================ -->
+<!--  SOMMAIRE                                                         -->
+<!-- ================================================================ -->
+
+\renewcommand{\contentsname}{SOMMAIRE}
+\setcounter{tocdepth}{2}
+
+{\hypersetup{hidelinks}
+\tableofcontents}
+
+\newpage
+
+<!-- ================================================================ -->
+<!--  LISTE DES GRAPHIQUES                                             -->
+<!-- ================================================================ -->
+
+\renewcommand{\listfigurename}{LISTE DES GRAPHIQUES}
+\listoffigures
+
+\newpage
+
+<!-- ================================================================ -->
+<!--  LISTE DES TABLEAUX                                               -->
+<!-- ================================================================ -->
+
+\renewcommand{\listtablename}{LISTE DES TABLEAUX}
+\listoftables
+
+\newpage
+
+<!-- ================================================================ -->
+<!--  LISTE DES ABRÉVIATIONS                                           -->
+<!-- ================================================================ -->
+
+\begin{center}
+  \textbf{\large LISTE DES ABRÉVIATIONS}
+\end{center}
+
+\vspace{0.5cm}
+
+\begin{tabular}{ll}
+  \textbf{ANSD}  & Agence Nationale de la Statistique et de la Démographie \\[0.2cm]
+  \textbf{BH}    & Benjamini-Hochberg \\[0.2cm]
+  \textbf{CV}    & Coefficient de Variation \\[0.2cm]
+  \textbf{EHCVM} & Enquête Harmonisée sur les Conditions de Vie des Ménages \\[0.2cm]
+  \textbf{ENSAE} & École Nationale de la Statistique et de l'Analyse Économique \\[0.2cm]
+  \textbf{FCFA}  & Franc de la Communauté Financière Africaine \\[0.2cm]
+  \textbf{FDR}   & False Discovery Rate (Taux de Faux Positifs) \\[0.2cm]
+  \textbf{GPS}   & Global Positioning System \\[0.2cm]
+  \textbf{HFC}   & High Frequency Checks (Vérifications à Haute Fréquence) \\[0.2cm]
+  \textbf{IPA}   & Innovations for Poverty Action \\[0.2cm]
+  \textbf{NSP}   & Ne Sait Pas \\[0.2cm]
+  \textbf{TAF}   & Taux d'Anomalie Forte \\[0.2cm]
+  \textbf{ATF}   & Anomalie de Type Fort \\
+\end{tabular}
+
+\newpage
+
+<!-- ================================================================ -->
+<!--  RÉSUMÉ                                                           -->
+<!-- ================================================================ -->
+
+\begin{center}
+  \textbf{\large RÉSUMÉ}
+\end{center}
+
+\vspace{0.5cm}
+
+Ce rapport présente une démarche systématique de détection de fraude dans des
+données d'enquête terrain simulées. À partir de 4\,800 questionnaires produits par
+32 enquêteurs fictifs --- dont deux fraudeurs identifiés a priori ---, nous
+construisons un score composite de suspicion fondé sur huit indicateurs couvrant
+les métadonnées de collecte (durée des interviews), les coordonnées GPS, la
+similarité cosinus entre les réponses, et trois tests statistiques inférentiels
+(Wilcoxon, Levene, binomial). La procédure de Benjamini-Hochberg est appliquée
+pour contrôler le taux de faux positifs au sein de chaque famille de tests.
+La normalisation min-max et une pondération par jugement d'expert permettent
+d'agréger ces signaux en un score unique compris entre 0 et 1. Avec un seuil de
+suspicion fixé à 0,70, la méthode identifie parfaitement les deux enquêteurs
+fraudeurs (sensibilité = 100\,\%, précision = 100\,\%, F\textsubscript{1} = 1,00).
+L'analyse de l'impact de la fraude révèle des biais relatifs allant jusqu'à 6,5\,\%
+sur certains indicateurs socio-économiques. Ces résultats, obtenus dans un cadre
+expérimental contrôlé, invitent toutefois à la prudence : la simulation caricaturale
+des comportements frauduleux facilite leur détection et ne préjuge pas des
+performances que la méthode atteindrait sur des données réelles où la fraude est
+plus subtile.
+
+\vspace{0.5cm}
+\noindent\textbf{Mots-clés :} fraude, enquête terrain, score composite,
+métadonnées, similarité cosinus, Benjamini-Hochberg, Sénégal
+
+\newpage
+
+<!-- ================================================================ -->
+<!--  ABSTRACT                                                         -->
+<!-- ================================================================ -->
+
+\begin{center}
+  \textbf{\large ABSTRACT}
+\end{center}
+
+\vspace{0.5cm}
+
+This report presents a systematic approach to fraud detection in simulated field
+survey data. Starting from 4,800 questionnaires collected by 32 fictitious
+enumerators --- two of whom are known fraudsters --- we build a composite suspicion
+score based on eight indicators covering collection metadata (interview duration),
+GPS coordinates, cosine similarity between responses, and three inferential
+statistical tests (Wilcoxon, Levene, binomial). The Benjamini-Hochberg procedure
+controls the false discovery rate within each family of tests. Min-max normalisation
+and expert-based weighting aggregate these signals into a single score ranging from
+0 to 1. Using a suspicion threshold of 0.70, the method perfectly identifies both
+fraudulent enumerators (sensitivity = 100\%, precision = 100\%, F\textsubscript{1} = 1.00).
+The impact analysis reveals relative biases of up to 6.5\% on socioeconomic
+indicators when fraud is left uncorrected. These results, obtained under controlled
+experimental conditions, nonetheless call for caution: the caricatural simulation
+of fraudulent behaviour makes detection straightforward and does not anticipate
+the performance the method would achieve in real survey settings where fraud is
+more subtle.
+
+\vspace{0.5cm}
+\noindent\textbf{Keywords:} fraud detection, field survey, composite score,
+metadata, cosine similarity, Benjamini-Hochberg, Senegal
+
+\newpage
+
+<!-- ================================================================ -->
+<!--  NUMÉROTATION ET EN-TÊTES DU CORPS                               -->
+<!-- ================================================================ -->
+
+\onehalfspacing
+\setcounter{page}{1}
+\pagenumbering{arabic}
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\textit{Détection de fraude --- ENSAE Dakar}}
+\fancyhead[R]{\textit{ISEP2 | 2025-2026}}
+\fancyfoot[C]{\thepage}
+\setcounter{secnumdepth}{3}
+
+<!-- ================================================================ -->
+<!--  CHAPITRE 1 — CONTEXTE ET OBJECTIFS                               -->
+<!-- ================================================================ -->
+
+# Chapitre 1 — Contexte et Objectifs du projet
+
+##  La fraude dans les enquêtes terrain : un problème structurel
+
+La qualité des données statistiques collectées sur le terrain repose en grande
+partie sur l'honnêteté et la rigueur des enquêteurs. Or, la pratique montre que
+certains agents peuvent être tentés de falsifier leurs données, que ce soit par
+manque de motivation, sous pression temporelle, ou pour satisfaire des quotas
+difficiles à atteindre. Ces comportements frauduleux constituent une menace directe
+pour la validité des indicateurs produits et, au-delà, pour les décisions de
+politique publique qui en découlent.
+
+On distingue classiquement trois formes de fraude dans les enquêtes ménages :
+
+- **La fraude totale (fabrication)** : l'enquêteur invente l'ensemble du questionnaire
+  sans se rendre chez le ménage. Les réponses sont alors cohérentes en apparence
+  mais statistiquement suspectes --- durées anormalement courtes, réponses très
+  homogènes d'un questionnaire à l'autre, GPS concentré en un seul point.
+
+- **La fraude partielle (duplication)** : l'enquêteur copie partiellement ou
+  intégralement les réponses d'un questionnaire précédent. La similarité entre
+  les réponses d'un même enquêteur devient alors anormalement élevée.
+
+- **La fraude de confort (questionnaire bâclé)** : l'enquêteur rencontre bien le
+  ménage mais abrège fortement l'interview, notamment pour les modules longs.
+  La durée est le principal signal détectable.
+
+Dans les grandes enquêtes nationales comme l'EHCVM, ces comportements peuvent
+affecter des milliers d'observations et introduire des biais systématiques sur
+des indicateurs aussi sensibles que le revenu, l'accès aux services de base ou
+la taille des ménages.
+
+##  Les approches modernes de détection : les High Frequency Checks
+
+Pour lutter contre ces pratiques, des organisations telles qu'Innovations for
+Poverty Action (IPA) ont développé des protocoles de vérification à haute fréquence
+(HFC). Ces procédures combinent plusieurs types d'indicateurs --- métadonnées,
+GPS, contenu des réponses --- pour produire un signal d'alerte permettant un
+suivi continu de la collecte. L'originalité de l'approche est de ne jamais se
+fier à un seul indice, mais d'agréger plusieurs signaux faibles en un indicateur
+composite robuste.
+
+##  Objectifs du projet
+
+Ce travail poursuit trois objectifs :
+
+1. **Construire et valider une batterie d'indicateurs** permettant de détecter
+   les comportements frauduleux à partir des seules données produites lors de la
+   collecte (métadonnées, GPS, réponses aux questionnaires).
+
+2. **Produire un score composite de suspicion** synthétisant ces indicateurs et
+   permettant de classer les enquêteurs par ordre de risque.
+
+3. **Quantifier l'impact de la fraude** sur les estimations socio-économiques
+   et illustrer le bénéfice d'une procédure de détection efficace.
+
+##  Organisation du rapport
+
+Le rapport est organisé comme suit. Le chapitre 2 présente la base de données
+simulée et l'analyse exploratoire. Le chapitre 3 décrit la construction du score
+composite et évalue ses performances. Le chapitre 4 quantifie l'impact de la
+fraude sur les estimations. Les chapitres 5 et 6 discutent respectivement les
+limites de la démarche et les recommandations pratiques.
+
+\newpage
+
+<!-- ================================================================ -->
+<!--  CHAPITRE 2 — DONNÉES ET ANALYSE EXPLORATOIRE                    -->
+<!-- ================================================================ -->
+
+# Chapitre 2 — Simulation des données et Analyse exploratoire
+
+##  Protocole de simulation
+
+Faute de données réelles d'enquête frauduleuse --- par nature difficiles d'accès
+---, ce projet repose sur un jeu de données simulées à l'aide du package R
+`fabricatr` (graine aléatoire : `set.seed(2026)`). Cette approche présente
+l'avantage de disposer d'une vérité terrain (`fraude_reelle`) permettant
+l'évaluation rigoureuse des méthodes de détection. Elle comporte en revanche une
+limite importante, discutée au chapitre 5 : les comportements frauduleux simulés
+sont délibérément prononcés, ce qui facilite leur détection et surestime les
+performances que l'on obtiendrait sur des données réelles.
+
+Le tableau ci-dessous résume les principaux paramètres de simulation.
+
+\needspace{8cm}
+```{r tab_simulation}
+tab_sim <- tibble(
+  Paramètre         = c("Nombre de questionnaires", "Nombre d'enquêteurs",
+                        "dont fraudeurs", "Zones géographiques",
+                        "Taux de fraude", "Graine aléatoire"),
+  Valeur            = c("4 800", "32", "2 (n°31 et 32)",
+                        "Dakar, Thiès, Saint-Louis, Ziguinchor",
+                        "6,25 % (300 questionnaires)", "2026")
+)
+
+kable(tab_sim, booktabs = TRUE,
+      caption = "Paramètres de simulation de la base de données",
+      col.names = c("Paramètre", "Valeur")) %>%
+  kable_styling(latex_options = c("hold_position", "striped"),
+                font_size = 10) %>%
+  column_spec(2, width = "8cm")
+```
+
+##  Structure de la base de données
+
+La base comprend `r nrow(enquete)` observations et
+`r ncol(enquete)` variables. Chaque ligne correspond à un questionnaire
+administré à un ménage. Le tableau suivant présente les statistiques descriptives
+des variables quantitatives principales.
+
+\needspace{9cm}
+```{r tab_stats_desc}
+stats_desc <- enquete %>%
+  summarise(
+    `Durée (min) — Moyenne` = round(mean(duree_minutes, na.rm = TRUE), 1),
+    `Durée (min) — Médiane` = round(median(duree_minutes, na.rm = TRUE), 1),
+    `Durée (min) — Écart-type` = round(sd(duree_minutes, na.rm = TRUE), 1),
+    `Revenu mensuel (FCFA) — Moyenne` = round(mean(revenu_mensuel, na.rm = TRUE), 0),
+    `Taille ménage — Moyenne` = round(mean(taille_menage, na.rm = TRUE), 2),
+    `Accès eau (%)` = round(mean(acces_eau, na.rm = TRUE) * 100, 1),
+    `Accès électricité (%)` = round(mean(acces_electricite, na.rm = TRUE) * 100, 1)
+  ) %>%
+  tidyr::pivot_longer(everything(),
+                      names_to = "Statistique", values_to = "Valeur") %>%
+  tidyr::separate(Statistique, into = c("Variable", "Mesure"),
+                  sep = " — ", fill = "right") %>%
+  mutate(Mesure = ifelse(is.na(Mesure), "", Mesure))
+
+kable(stats_desc, booktabs = TRUE,
+      caption = "Statistiques descriptives des variables quantitatives (N = 4 800)",
+      col.names = c("Variable", "Mesure", "Valeur")) %>%
+  kable_styling(latex_options = c("hold_position", "striped"),
+                font_size = 10)
+```
+
+La durée médiane d'interview s'établit à
+`r round(median(enquete$duree_minutes, na.rm = TRUE), 1)` minutes,
+avec un écart-type notable témoignant d'une forte dispersion. Une attention
+particulière sera portée aux interviews de durée inférieure à 15 minutes,
+seuil en deçà duquel un questionnaire ne peut raisonnablement pas être administré
+dans sa totalité.
+
+##  Visualisations exploratoires
+
+###  Distribution des durées par profil
+
+```{r fig_densite, fig.cap="Distribution des durées d'interview selon le profil de l'enquêteur (honnête vs fraudeur)"}
+ggplot(enquete, aes(x = duree_minutes, fill = type, colour = type)) +
+  geom_density(alpha = 0.4, linewidth = 0.8) +
+  scale_fill_manual(values  = c("Fraudeur" = "#e74c3c",
+                                "Honnête"  = "#2ecc71")) +
+  scale_colour_manual(values = c("Fraudeur" = "#c0392b",
+                                 "Honnête"  = "#27ae60")) +
+  geom_vline(xintercept = 15, linetype = "dashed",
+             colour = "grey30", linewidth = 0.7) +
+  annotate("text", x = 16, y = Inf, label = "Seuil 15 min",
+           vjust = 1.5, hjust = 0, size = 3, colour = "grey30") +
+  labs(x = "Durée (minutes)", y = "Densité",
+       fill = "Profil", colour = "Profil") +
+  theme_minimal(base_size = 11) +
+  theme(legend.position = "bottom")
+```
+
+La figure 1 révèle une bimodalité très marquée dans la distribution globale des
+durées. Les enquêteurs honnêtes concentrent leurs interviews autour de la valeur
+centrale attendue, tandis que les fraudeurs produisent exclusivement des
+questionnaires de très courte durée, en-deçà du seuil de 15 minutes. Cette
+séparation nette constitue le premier signal de suspicion et motivera l'inclusion
+de deux indicateurs de durée dans le score composite.
+
+###  Durées par enquêteur
+
+```{r fig_boxplot, fig.cap="Distribution des durées d'interview par enquêteur (trié par médiane croissante)", fig.height=5}
+ordre_mediane <- enquete %>%
+  group_by(enqueteur_id) %>%
+  summarise(med = median(duree_minutes, na.rm = TRUE)) %>%
+  arrange(med) %>%
+  pull(enqueteur_id)
+
+enquete %>%
+  mutate(
+    id_enq_f  = factor(enqueteur_id, levels = ordre_mediane),
+    highlight = ifelse(fraude_reelle == 1, "Fraudeur", "Honnête")
+  ) %>%
+  ggplot(aes(x = id_enq_f, y = duree_minutes, fill = highlight)) +
+  geom_boxplot(outlier.size = 0.5, linewidth = 0.4) +
+  scale_fill_manual(values = c("Fraudeur" = "#e74c3c", "Honnête" = "#bdc3c7")) +
+  geom_hline(yintercept = 15, linetype = "dashed",
+             colour = "grey30", linewidth = 0.6) +
+  labs(x = "Enquêteur (trié par médiane)", y = "Durée (minutes)", fill = "") +
+  theme_minimal(base_size = 10) +
+  theme(axis.text.x  = element_text(size = 7, angle = 45, hjust = 1),
+        legend.position = "bottom")
+```
+
+Le classement par médiane croissante place immédiatement les enquêteurs 31 et 32
+en tête : leurs distributions sont comprimées dans la zone sub-15 minutes et
+présentent une variance quasi nulle, signe caractéristique d'une fabrication
+systématique de questionnaires.
+
+###  Localisation GPS par zone
+
+```{r fig_gps_global, fig.cap="Localisation GPS des interviews par zone géographique"}
+ggplot(enquete,
+       aes(x = longitude, y = latitude, colour = type, size = type)) +
+  geom_point(alpha = 0.5) +
+  scale_colour_manual(values = c("Fraudeur" = "#e74c3c",
+                                 "Honnête"  = "#3498db")) +
+  scale_size_manual(values   = c("Fraudeur" = 2, "Honnête" = 0.8)) +
+  facet_wrap(~ zone, scales = "free") +
+  labs(x = "Longitude", y = "Latitude",
+       colour = "Profil", size = "Profil") +
+  theme_minimal(base_size = 10) +
+  theme(legend.position = "bottom",
+        strip.text = element_text(face = "bold"))
+```
+
+La vue par zone géographique (figure 3) révèle que les points GPS des fraudeurs
+sont anormalement concentrés : ils ne couvrent qu'une infime portion du territoire
+de leur zone, suggérant que les coordonnées ont été fabriquées à proximité d'un
+point fixe plutôt que relevées sur le terrain.
+
+###  Zoom GPS — Fraudeurs vs enquêteurs honnêtes
+
+```{r fig_gps_zoom, fig.cap="Zoom GPS : dispersion des coordonnées pour les fraudeurs (rouge) et un sous-ensemble d'enquêteurs honnêtes (bleu)"}
+set.seed(42)
+ids_honnetes_zoom <- sample(1:30, 4)
+
+enquete %>%
+  filter(enqueteur_id %in% c(31, 32, ids_honnetes_zoom)) %>%
+  mutate(label_enq = paste0("Enq. ", enqueteur_id,
+                             ifelse(fraude_reelle == 1, " (F)", ""))) %>%
+  ggplot(aes(x = longitude, y = latitude,
+             colour = type, shape = type)) +
+  geom_point(alpha = 0.6, size = 1.5) +
+  scale_colour_manual(values = c("Fraudeur" = "#e74c3c",
+                                 "Honnête"  = "#3498db")) +
+  facet_wrap(~ label_enq, scales = "free") +
+  labs(x = "Longitude", y = "Latitude",
+       colour = "Profil", shape = "Profil") +
+  theme_minimal(base_size = 9) +
+  theme(legend.position = "bottom",
+        strip.text = element_text(size = 7))
+```
+
+##  Présentation des indicateurs de fraude retenus
+
+Sur la base de l'analyse exploratoire, huit indicateurs sont retenus, regroupés
+en trois familles. Deux indicateurs initialement envisagés ont été écartés : le
+coefficient de variation des durées (fortement corrélé avec le z-score) et
+l'intervalle minimum entre questionnaires (signal trop bruité dans la simulation).
+Le tableau ci-après présente les indicateurs retenus avec leur famille, leur
+logique de détection et leur poids dans le score composite.
+
+\needspace{10cm}
+```{r tab_indicateurs}
+tab_ind <- tibble(
+  N    = c("1", "3", "4", "5", "7", "8", "9", "10"),
+  Indicateur = c(
+    "Z-score de la durée moyenne",
+    "Proportion d'interviews < 15 min",
+    "Dispersion GPS (distance moyenne au centroïde)",
+    "Distance Haversine maximale",
+    "Similarité cosinus moyenne entre questionnaires",
+    "Test de Wilcoxon sur les durées",
+    "Test de Levene sur le revenu",
+    "Test binomial sur les réponses NSP"
+  ),
+  Famille = c("Durée", "Durée", "GPS", "GPS",
+              "Contenu", "Inférentiel", "Inférentiel", "Inférentiel"),
+  Signal   = c(
+    "Durée moyenne anormalement faible",
+    "Trop d'interviews trop courtes",
+    "Points GPS trop concentrés",
+    "Zone géographique trop restreinte",
+    "Réponses trop similaires entre questionnaires",
+    "Distribution de durée anormale",
+    "Variance du revenu anormale",
+    "Excès de réponses Ne Sait Pas"
+  ),
+  Poids = c(2.0, 2.0, 1.5, 1.5, 2.0, 1.0, 1.5, 1.5)
+)
+
+kable(tab_ind, booktabs = TRUE,
+      caption = "Indicateurs retenus, famille de détection et pondération",
+      col.names = c("N°", "Indicateur", "Famille", "Signal détecté", "Poids")) %>%
+  kable_styling(latex_options = c("hold_position", "striped", "scale_down"),
+                font_size = 9) %>%
+  column_spec(2, width = "5cm") %>%
+  column_spec(4, width = "4cm")
+```
+
+\newpage
+
+<!-- ================================================================ -->
+<!--  CHAPITRE 3 — SCORE COMPOSITE                                     -->
+<!-- ================================================================ -->
+
+# Chapitre 3 — Construction du score composite de suspicion
+
+##  Indicateurs de durée (n°1 et n°3)
+
+**Indicateur 1 — Z-score de la durée moyenne.** Pour chaque enquêteur $i$,
+on calcule la durée moyenne de ses questionnaires $\bar{d}_i$, puis son
+z-score par rapport à l'ensemble des enquêteurs :
+$$z_i = \frac{\bar{d}_i - \overline{\bar{d}}}{\sigma_{\bar{d}}}$$
+Une valeur très négative signale des interviews systématiquement trop courtes.
+Le poids de 2 accordé à cet indicateur reflète le fait qu'il constitue le
+signal le plus immédiatement interprétable et le plus difficile à maquiller.
+
+**Indicateur 3 — Proportion d'interviews inférieures à 15 minutes.**
+Ce seuil, couramment utilisé dans les protocoles HFC, est calibré sur la durée
+minimale raisonnable pour administrer un questionnaire standard. Il complète
+le z-score en captant les comportements où la durée moyenne est acceptable mais
+masque une sous-population de questionnaires bâclés.
+
+```{r fig_lollipop_zscore, fig.cap="Z-scores des durées moyennes par enquêteur (rouge = fraudeurs, seuil ±2 indiqué)"}
+score_final %>%
+  mutate(
+    couleur = ifelse(fraude_reelle == 1, "Fraudeur", "Honnête"),
+    id_f    = reorder(factor(enqueteur_id), z_duree)
+  ) %>%
+  ggplot(aes(x = id_f, y = z_duree, colour = couleur)) +
+  geom_segment(aes(x = id_f, xend = id_f, y = 0, yend = z_duree),
+               linewidth = 0.8) +
+  geom_point(size = 3) +
+  geom_hline(yintercept = c(-2, 2), linetype = "dashed",
+             colour = "grey50", linewidth = 0.5) +
+  scale_colour_manual(values = c("Fraudeur" = "#e74c3c",
+                                 "Honnête"  = "#2c3e50")) +
+  coord_flip() +
+  labs(x = "Enquêteur", y = "Z-score de la durée moyenne",
+       colour = "") +
+  theme_minimal(base_size = 10) +
+  theme(legend.position = "bottom")
+```
+
+##  Indicateurs GPS (n°4 et n°5)
+
+**Indicateur 4 — Dispersion GPS ($D_i$).** Pour chaque enquêteur, on calcule
+le centroïde de ses points GPS, puis la distance Haversine moyenne entre chaque
+point et ce centroïde :
+$$D_i = \frac{1}{n_i} \sum_{j=1}^{n_i} d_H\!\left(\mathbf{p}_{ij},\,\bar{\mathbf{p}}_i\right)$$
+Une faible dispersion indique que l'enquêteur a réalisé toutes ses interviews
+dans un rayon très réduit, ce qui est suspect pour une enquête couvrant une
+zone étendue.
+
+**Indicateur 5 — Distance maximale.** La distance au centroïde la plus grande
+observée pour un enquêteur complète la mesure de dispersion en capturant les
+cas où quelques points éloignés masquent une concentration générale.
+
+Il convient de souligner une limite de ces deux indicateurs : dans certains
+contextes réels, un enquêteur peut légitimement travailler dans un quartier
+dense où les ménages sont naturellement très proches. Les seuils retenus ici
+sont calibrés sur les données simulées et devraient être réévalués selon les
+caractéristiques terrain d'une enquête réelle.
+
+##  Indicateur de similarité cosinus (n°7)
+
+La similarité cosinus entre deux questionnaires $j$ et $k$ est définie par :
+$$\cos(\theta_{jk}) = \frac{\mathbf{r}_j \cdot \mathbf{r}_k}{\|\mathbf{r}_j\| \cdot \|\mathbf{r}_k\|}$$
+où $\mathbf{r}_j$ est le vecteur des réponses numériques du questionnaire $j$.
+Pour chaque enquêteur, on calcule la similarité cosinus moyenne sur toutes les
+paires de questionnaires qu'il a produits. Une valeur proche de 1 traduit des
+réponses quasi-identiques d'un ménage à l'autre, ce qui est le signe d'une
+duplication ou d'une fabrication systématique.
+
+```{r fig_lollipop_cosinus, fig.cap="Similarité cosinus moyenne par enquêteur (rouge = fraudeurs)"}
+score_final %>%
+  mutate(
+    couleur = ifelse(fraude_reelle == 1, "Fraudeur", "Honnête"),
+    id_f    = reorder(factor(enqueteur_id), similarite_moyenne)
+  ) %>%
+  ggplot(aes(x = id_f, y = similarite_moyenne, colour = couleur)) +
+  geom_segment(aes(x = id_f, xend = id_f, y = 0, yend = similarite_moyenne),
+               linewidth = 0.8) +
+  geom_point(size = 3) +
+  scale_colour_manual(values = c("Fraudeur" = "#e74c3c",
+                                 "Honnête"  = "#2c3e50")) +
+  coord_flip() +
+  labs(x = "Enquêteur", y = "Similarité cosinus moyenne",
+       colour = "") +
+  theme_minimal(base_size = 10) +
+  theme(legend.position = "bottom")
+```
+
+##  Tests statistiques inférentiels (n°8, 9, 10)
+
+Les tests statistiques constituent une troisième source d'information, complémentaire
+aux indicateurs descriptifs, car ils formalisent la question : *la distribution
+observée pour cet enquêteur est-elle compatible avec celle du reste de
+l'échantillon ?*
+
+- **Test de Wilcoxon (n°8)** : compare la distribution des durées de chaque
+  enquêteur à celle de l'ensemble des autres. Ce test non paramétrique est choisi
+  car la distribution des durées est asymétrique. Son poids de 1 (inférieur aux
+  indicateurs de durée) est justifié par la redondance partielle avec l'indicateur 1.
+
+- **Test de Levene (n°9)** : teste l'égalité des variances du revenu mensuel
+  entre les questionnaires d'un enquêteur et le reste de la base. Un fraudeur
+  qui invente des revenus produit souvent une variance anormalement faible
+  (il recopie autour d'une valeur fixe) ou anormalement élevée (réponses
+  tirées aléatoirement).
+
+- **Test binomial (n°10)** : compare la proportion de réponses "Ne Sait Pas"
+  d'un enquêteur à la proportion globale de référence. Un excès de NSP peut
+  indiquer que l'enquêteur n'a pas réellement posé les questions.
+
+**Correction des p-valeurs.** Avec 32 enquêteurs et 3 familles de tests, le
+risque de faux positifs par accumulation est non négligeable. La procédure de
+Benjamini-Hochberg (BH) est appliquée séparément à chaque famille de tests,
+ce qui contrôle le FDR tout en étant moins conservatrice que la correction de
+Bonferroni. Ce choix est défendable dans un contexte où les faux positifs ont
+des conséquences graves (suspicion injustifiée à l'égard d'un enquêteur honnête).
+
+##  Normalisation min-max et pondération
+
+Afin d'agréger des indicateurs d'unités hétérogènes (z-scores, proportions,
+p-valeurs), chaque indicateur est normalisé sur l'intervalle $[0,1]$ par la
+transformation min-max :
+$$\tilde{n}_{ik} = \frac{x_{ik} - \min_i(x_{ik})}{\max_i(x_{ik}) - \min_i(x_{ik})}$$
+La convention est que **la valeur 1 correspond à la situation la plus suspecte**.
+Pour les indicateurs fondés sur des p-valeurs, on utilise donc $1 - p_{\text{adj}}$.
+
+Le score composite est ensuite calculé comme une moyenne pondérée :
+$$S_i = \frac{\sum_{k=1}^{8} w_k \cdot \tilde{n}_{ik}}{\sum_{k=1}^{8} w_k}
+      = \frac{2\tilde{n}_{i1} + 2\tilde{n}_{i3} + 1{,}5\tilde{n}_{i4} +
+              1{,}5\tilde{n}_{i5} + 2\tilde{n}_{i7} + \tilde{n}_{i8} +
+              1{,}5\tilde{n}_{i9} + 1{,}5\tilde{n}_{i10}}{13}$$
+
+La somme des poids vaut 13, ce qui garantit que $S_i \in [0,1]$.
+
+La pondération retenue repose sur un jugement d'expert mobilisant deux critères :
+(i) la *force du signal* — les indicateurs de durée et de similarité cosinus
+sont les plus discriminants dans les enquêtes connues ; (ii) *l'indépendance
+relative* — on attribue un poids plus faible au test de Wilcoxon (n°8) car
+il mesure fondamentalement la même information que le z-score (n°1).
+
+Le seuil de suspicion est fixé à $S_i > 0{,}70$. Ce choix privilégie la
+**minimisation des faux positifs** : une détection erronée peut nuire à la
+réputation d'un enquêteur honnête et créer des tensions dans l'équipe de collecte.
+Un signal composite élevé ne constitue jamais à lui seul une preuve ; il
+déclenche une procédure de vérification approfondie (retours terrain, entretiens).
+
+##  Résultats et performances
+
+```{r fig_lollipop_score, fig.cap="Score composite de suspicion par enquêteur (seuil 0,70 en rouge)"}
+score_final %>%
+  mutate(
+    couleur = case_when(
+      fraude_reelle == 1 ~ "Fraudeur",
+      suspect == "Suspect" ~ "Faux positif",
+      TRUE ~ "Honnête"
+    ),
+    id_f = reorder(factor(enqueteur_id), score_composite)
+  ) %>%
+  ggplot(aes(x = id_f, y = score_composite, colour = couleur)) +
+  geom_segment(aes(x = id_f, xend = id_f, y = 0, yend = score_composite),
+               linewidth = 0.8) +
+  geom_point(size = 3) +
+  geom_hline(yintercept = 0.70, linetype = "dashed",
+             colour = "#e74c3c", linewidth = 0.8) +
+  annotate("text", x = 2, y = 0.72, label = "Seuil = 0,70",
+           colour = "#e74c3c", size = 3.2, hjust = 0) +
+  scale_colour_manual(values = c("Fraudeur"    = "#e74c3c",
+                                 "Faux positif" = "#e67e22",
+                                 "Honnête"     = "#2c3e50")) +
+  scale_y_continuous(limits = c(0, 1)) +
+  coord_flip() +
+  labs(x = "Enquêteur", y = "Score composite", colour = "") +
+  theme_minimal(base_size = 10) +
+  theme(legend.position = "bottom")
+```
+
+\needspace{8cm}
+```{r tab_top5}
+top5 <- score_final %>%
+  arrange(desc(score_composite)) %>%
+  slice_head(n = 5) %>%
+  select(enqueteur_id, duree_moy, prop_courtes,
+         D_i, similarite_moyenne, score_composite, suspect, fraude_reelle) %>%
+  mutate(
+    duree_moy     = round(duree_moy,     1),
+    prop_courtes  = round(prop_courtes * 100, 1),
+    D_i           = round(D_i,           3),
+    similarite_moyenne       = round(similarite_moyenne,       3),
+    score_composite = round(score_composite, 3)
+  )
+
+kable(top5, booktabs = TRUE,
+      caption = "Top 5 des enquêteurs selon le score composite de suspicion",
+      col.names = c("Enq.", "Durée moy. (min)", "Prop. < 15 min (%)",
+                    "D_i (km)", "Sim. cosinus",
+                    "Score", "Décision", "Fraude réelle")) %>%
+  kable_styling(latex_options = c("hold_position", "striped"),
+                font_size = 9) %>%
+  row_spec(which(top5$fraude_reelle == 1), bold = TRUE,
+           color = "white", background = "#e74c3c")
+```
+
+\needspace{8cm}
+```{r tab_confusion}
+perf_tab <- tibble(
+  Métrique = c("Vrais Positifs (VP)", "Faux Positifs (FP)",
+               "Faux Négatifs (FN)", "Vrais Négatifs (VN)",
+               "Sensibilité",        "Spécificité",
+               "Précision",          "Score F₁"),
+  Valeur   = as.character(c(
+    vp, fp, fn, vn,
+    paste0(round(sensibilite  * 100, 1), " %"),
+    paste0(round(specificite  * 100, 1), " %"),
+    paste0(round(precision    * 100, 1), " %"),
+    round(f1_score, 3)
+  ))
+)
+
+kable(perf_tab, booktabs = TRUE,
+      caption = "Performances de détection — matrice de confusion et métriques",
+      col.names = c("Métrique", "Valeur")) %>%
+  kable_styling(latex_options = c("hold_position"),
+                font_size = 10, full_width = FALSE)
+```
+
+La méthode identifie **parfaitement** les deux enquêteurs fraudeurs (enquêteurs 31
+et 32) avec des scores supérieurs à 0,95, sans aucun faux positif ni faux négatif.
+La sensibilité et la précision atteignent toutes deux 100\%, conduisant à un
+score F\textsubscript{1} de 1,000. Ce résultat spectaculaire appelle cependant
+une réserve de méthode majeure : il est la conséquence directe d'une simulation
+caricaturale, dans laquelle les fraudeurs présentent des profils extrêmes sur
+tous les indicateurs simultanément. Dans un contexte réel, les performances
+seraient nécessairement inférieures, pour des raisons discutées au chapitre 5.
+
+\newpage
+
+<!-- ================================================================ -->
+<!--  CHAPITRE 4 — IMPACT SUR LES ESTIMATIONS                         -->
+<!-- ================================================================ -->
+
+# Chapitre 4 — Impact de la fraude sur les estimations socio-économiques
+
+##  Méthodologie de comparaison
+
+Pour quantifier le biais introduit par la fraude, nous comparons deux séries
+d'estimations :
+
+- **E1** : estimations calculées sur la totalité des 4800 questionnaires,
+  comme si aucune procédure de détection n'avait été menée.
+- **E2** : estimations après retrait des questionnaires produits par les enquêteurs
+  classés comme suspects ($n = `r sum(score_final$suspect == "Suspect") * 150`$
+  questionnaires retirés), soit 4500 questionnaires retenus.
+
+
+Le biais relatif est calculé comme :
+$$\text{Biais relatif}(\%) = \frac{E1 - E2}{E2} \times 100$$
+
+##  Résultats
+
+\needspace{9cm}
+```{r tab_biais}
+
+biais_affich <- biais %>%
+  mutate(
+    E1_sans_correction = case_when(
+      Variable == "Revenu mensuel (FCFA)" ~ format(round(E1_sans_correction, 0),
+                                                    big.mark = " "),
+      TRUE ~ as.character(round(E1_sans_correction, 1))
+    ),
+    E2_corrige = case_when(
+      Variable == "Revenu mensuel (FCFA)" ~ format(round(E2_corrige, 0),
+                                                    big.mark = " "),
+      TRUE ~ as.character(round(E2_corrige, 1))
+    ),
+    Biais_relatif_pct = paste0(round(Biais_relatif_pct, 1), " %")
+  ) %>%
+  select(Variable, E1_sans_correction, E2_corrige, Biais_relatif_pct)  # ✅ retire Biais_absolu
+
+
+kable(biais_affich, booktabs = TRUE,
+      caption = "Impact de la fraude sur les estimations socio-économiques (E1 vs E2)",
+      col.names = c("Variable", "E1 (sans correction)",
+                    "E2 (après correction)", "Biais relatif")) %>%
+  kable_styling(latex_options = c("hold_position", "striped"),
+                font_size = 10) %>%
+  column_spec(4, bold = TRUE)
+
+```
+
+
+```{r fig_biais, fig.cap="Biais relatif des estimations avant correction de la fraude (E1 vs E2)"}
+biais %>%
+  ggplot(aes(x = reorder(Variable, abs(Biais_relatif_pct)),
+             y = Biais_relatif_pct,
+             fill = Biais_relatif_pct > 0)) +
+  geom_col(width = 0.6) +
+  geom_hline(yintercept = 0, linewidth = 0.6) +
+  scale_fill_manual(values = c("TRUE" = "#e74c3c", "FALSE" = "#3498db"),
+                    labels = c("TRUE" = "Surestimation", "FALSE" = "Sous-estimation")) +
+  coord_flip() +
+  labs(x = "", y = "Biais relatif (%)", fill = "Direction du biais") +
+  theme_minimal(base_size = 11) +
+  theme(legend.position = "bottom")
+```
+
+##  Interprétation
+
+```{r interp_biais, include=FALSE}
+biais_max  <- biais$Biais_relatif_pct[which.max(abs(biais$Biais_relatif_pct))]
+var_max    <- biais$Variable[which.max(abs(biais$Biais_relatif_pct))]
+biais_elec <- biais$Biais_relatif_pct[biais$Variable == "Accès à l'électricité (%)"]
+biais_rev  <- biais$Biais_relatif_pct[biais$Variable == "Revenu mensuel (FCFA)"]
+biais_eau  <- biais$Biais_relatif_pct[biais$Variable == "Accès à l'eau (%)"]
+biais_tail <- biais$Biais_relatif_pct[biais$Variable == "Taille du ménage"]
+n_retires  <- nrow(enquete) - nrow(echantillon_E2)
+```
+
+Les résultats montrent que la non-correction de la fraude introduit des biais
+mesurables sur l'ensemble des indicateurs. Le biais le plus marqué concerne
+**`r var_max`** (`r round(biais_max, 1)`&nbsp;%), ce qui s'explique par la
+tendance des fraudeurs simulés à sur- ou sous-déclarer systématiquement cette
+variable pour simplifier la fabrication du questionnaire. Le revenu mensuel est
+biaisé de `r round(biais_rev, 1)`&nbsp;%, la taille du ménage de
+`r round(biais_tail, 1)`&nbsp;% et l'accès à l'eau de
+`r round(biais_eau, 1)`&nbsp;%.
+
+Ces biais, de magnitude modérée à l'échelle de l'ensemble de l'échantillon
+(`r n_retires` questionnaires frauduleux sur `r nrow(enquete)`, soit 6,25&nbsp;%),
+illustrent néanmoins un phénomène important : même une faible proportion de
+fraudeurs introduit des distorsions systématiques et unidirectionnelles, qui ne
+se compensent pas et faussent donc les indicateurs agrégés.
+
+**Note méthodologique — E2 = E3 dans ce projet.** Avec un F\textsubscript{1}
+de 1,000, l'échantillon corrigé E2 coïncide ici avec la vérité terrain E3 : les
+estimations post-correction sont les estimations exactes que l'on obtiendrait
+si la fraude n'avait jamais eu lieu. Ce résultat exceptionnel découle de la
+simulation caricaturale : dans un contexte réel, où la fraude est plus subtile,
+E2 et E3 différeraient et un biais résiduel subsisterait après correction.
+
+
+\newpage
+
+<!-- ================================================================ -->
+<!--  CHAPITRE 5 — DÉFIS ET LIMITES                                   -->
+<!-- ================================================================ -->
+
+# Chapitre 5 — Défis et Limites
+
+##  Les biais inhérents à la simulation
+
+La limite fondamentale de ce travail réside dans son cadre expérimental. Les
+enquêteurs fraudeurs ont été simulés avec des comportements délibérément extrêmes
+--- durées sub-minimales, réponses quasi-identiques, GPS concentré --- ce qui
+rend leur détection triviale. Dans la réalité, un enquêteur fraudeur expérimenté
+calibre ses durées pour rester dans la plage normale, introduit une variabilité
+artificielle dans ses réponses, et falsifie ses coordonnées GPS (cas d'un questionnaire papier) de manière
+plausible. Les performances de la méthode sur des données réelles seraient
+nécessairement inférieures, et un $F_1 = 1{,}000$ constitue un plafond théorique
+inatteignable en conditions opérationnelles.
+
+##  Subjectivité de la pondération
+
+Les poids attribués aux huit indicateurs résultent d'un jugement d'expert et
+non d'une procédure statistique formelle. Des approches alternatives --- analyse
+en composantes principales, régression logistique pénalisée, forêts aléatoires
+--- permettraient de dériver des poids à partir des données elles-mêmes. Le
+choix d'une pondération experte est défendable dans un contexte pédagogique,
+mais il introduit un degré de subjectivité qui devrait être explicitement
+mentionné dans un rapport de production statistique officiel.
+
+##  Dépendance entre indicateurs
+
+Les huit indicateurs retenus ne sont pas mutuellement indépendants. En particulier,
+les indicateurs de durée (n°1 et n°3) sont fortement corrélés entre eux, tout
+comme les indicateurs GPS (n°4 et n°5). Cette corrédondance peut conduire à
+une surpondération implicite de certains signaux. L'écartement des indicateurs 2
+et 6 (initialement envisagés) atténue partiellement ce problème sans le résoudre
+entièrement.
+
+##  Sensibilité du seuil de suspicion
+
+Le seuil $S_i > 0{,}70$ a été fixé de manière à minimiser les faux positifs.
+Abaisser ce seuil augmenterait la sensibilité mais au prix d'une augmentation
+des faux positifs, ce qui poserait des problèmes éthiques sérieux. La figure 7
+montre que la séparation entre les scores des fraudeurs ($> 0{,}95$) et des
+honnêtes ($< 0{,}20$) est si nette dans notre simulation qu'une large plage de
+seuils produirait le même résultat. En données réelles, ce gap serait beaucoup
+plus étroit, rendant le choix du seuil beaucoup plus délicat.
+
+##  Généralisation géographique
+
+Les seuils calibrés pour les indicateurs GPS sont spécifiques aux zones simulées
+(Dakar, Thiès, Saint-Louis, Ziguinchor). Ils ne seraient pas directement
+transposables à des contextes où la densité des ménages, la topographie ou
+les contraintes d'accès justifient une concentration naturelle des interviews.
+
+\newpage
+
+<!-- ================================================================ -->
+<!--  CHAPITRE 6 — RECOMMANDATIONS                                     -->
+<!-- ================================================================ -->
+
+# Chapitre 6 — Recommandations et Suggestions
+
+##  Pour la mise en œuvre opérationnelle
+
+**Intégrer les HFC dès la conception de l'enquête.** La détection de fraude
+est nettement plus efficace lorsqu'elle est prévue dès la phase de conception :
+cela implique de collecter systématiquement les horodatages (heure de début et
+de fin), les coordonnées GPS, et de prévoir dans le questionnaire des variables
+sentinelles permettant de détecter les incohérences (questions de contrôle,
+modules redondants).
+
+**Mettre en place un suivi en temps réel.** Le calcul des indicateurs devrait
+être automatisé et réalisé quotidiennement pendant la collecte, et non à
+posteriori. Un tableau de bord de supervision (type Shiny) permettrait aux
+superviseurs de terrain d'identifier rapidement les enquêteurs suspects et
+d'organiser des contrôles ciblés.
+
+**Ne jamais agir sur la base du score seul.** Un score composite élevé doit
+déclencher une procédure de vérification (retour terrain, entretien avec
+l'enquêteur, comparaison avec des questionnaires de référence), pas une sanction
+directe. L'erreur humaine et les défaillances techniques peuvent produire des
+profils suspects sans intention frauduleuse.
+
+##  Pour l'amélioration méthodologique
+
+**Calibrer les poids statistiquement.** Dans un cadre où des données historiques
+d'enquêtes comportant des cas avérés de fraude sont disponibles, une régression
+logistique ou un modèle de forêt aléatoire permettrait d'estimer les poids
+de manière données-dépendante, réduisant ainsi la subjectivité du jugement d'expert.
+
+**Compléter par des indicateurs de cohérence interne.** Des vérifications
+logiques (incohérences entre réponses au sein du même questionnaire, valeurs
+hors plage, séquences de réponses suspectes) constituent un quatrième niveau
+de détection complémentaire aux trois familles retenues ici.
+
+**Adapter les seuils au contexte.** Pour chaque zone ou vague d'enquête,
+les seuils des indicateurs GPS et de durée devraient être recalibrés à partir
+des données collectées par les enquêteurs dont l'honnêteté est vérifiée par
+un sous-échantillon de contrôle.
+
+##  Pour le cadre institutionnel
+
+Les institutions statistiques nationales devraient se doter de **protocoles
+formels de contrôle qualité de la collecte**, inspirés des standards développés
+par IPA et adaptés au contexte local. Ces protocoles devraient inclure une
+formation des superviseurs à la lecture des indicateurs HFC, et prévoir
+des sanctions claires ainsi que des procédures de recours pour les enquêteurs
+injustement mis en cause.
+
+\newpage
+
+<!-- ================================================================ -->
+<!--  ANNEXES                                                          -->
+<!-- ================================================================ -->
+
+# Annexes
+
+## Annexe A — Tableau complet des indicateurs pour les 32 enquêteurs
+
+```{r tab_annexe_complet}
+tab_complet <- score_final %>%
+  select(enqueteur_id, duree_moy, prop_courtes, D_i, dist_max_km,
+         similarite_moyenne, score_composite, suspect, fraude_reelle) %>%
+  arrange(desc(score_composite)) %>%
+  mutate(
+    duree_moy       = round(duree_moy, 1),
+    prop_courtes    = round(prop_courtes * 100, 1),
+    D_i             = round(D_i, 3),
+    dist_max_km     = round(dist_max_km, 2),
+    similarite_moyenne         = round(similarite_moyenne, 3),
+    score_composite = round(score_composite, 3)
+  )
+
+fraudeurs_idx <- which(tab_complet$fraude_reelle == 1)
+
+kable(tab_complet, booktabs = TRUE, longtable = TRUE,
+      caption = "Tableau complet des indicateurs pour les 32 enquêteurs (trié par score décroissant)",
+      col.names = c("Enq.", "Dur. moy. (min)", "Prop. < 15 min (%)",
+                    "D_i (km)", "Dist. max (km)", "Sim. cosinus",
+                    "Score", "Décision", "Fraude réelle")) %>%
+  kable_styling(latex_options = c("hold_position", "repeat_header", "striped"),
+                font_size = 8) %>%
+  row_spec(fraudeurs_idx, bold = TRUE,
+           color = "white", background = "#e74c3c") %>%
+  footnote(general = "Les lignes en rouge correspondent aux enquêteurs fraudeurs (fraude\\_reelle = 1).",
+           general_title = "Note :",
+           footnote_as_chunk = TRUE)
+```
+
+\newpage
+
+## Annexe B — Note sur la procédure de correction BH
+
+La procédure de Benjamini-Hochberg contrôle le taux de faux positifs (FDR)
+parmi les tests effectués simultanément. Pour une famille de $m$ tests avec
+des p-valeurs ordonnées $p_{(1)} \leq p_{(2)} \leq \cdots \leq p_{(m)}$,
+le seuil d'acceptation pour le $k$-ième test est :
+$$p_{(k)} \leq \frac{k}{m} \cdot \alpha$$
+avec $\alpha = 0{,}05$. Dans ce projet, la correction est appliquée séparément
+à chacune des trois familles de tests (Wilcoxon, Levene, binomial), chaque
+famille comportant $m = 32$ tests (un par enquêteur). Ce choix est plus conservateur
+qu'une correction globale sur les $3 \times 32 = 96$ tests, mais plus en accord
+avec la nature distincte de chaque famille de tests.
+
+
+<!-- FIN DU RAPPORT -->
